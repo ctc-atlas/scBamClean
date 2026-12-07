@@ -1,0 +1,5 @@
+numpy>=1.22
+scipy>=1.8
+pandas>=1.5
+# Optional (required only when passing --cellbender-h5 / --out-h5 to post_cellbender_filter.py):
+h5py>=3.8

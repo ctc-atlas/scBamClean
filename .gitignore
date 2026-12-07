@@ -1,0 +1,16 @@
+# Compiled C++17 binaries (build via `bash build.sh`)
+bam_decontam_engine
+bam_recount_engine
+t4_fast_pileup
+*.o
+*.so
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Generated demo / test outputs
+examples/demo_test_output/
+_work_molecules/
+*.tmp
+.DS_Store
