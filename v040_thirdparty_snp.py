@@ -566,6 +566,7 @@ def run_t4_snp_for_sample(
     cell_df: pd.DataFrame,
     bam_cb_map: Optional[Dict[str, str]] = None,
     rpu_flagged_cbs: Optional[set] = None,
+    rpu_gmm_active: bool = False,
     t4_vcf: Path = DEFAULT_T4_VCF,
     t4_bin: Path = DEFAULT_T4_BIN,
     threads: int = 8,
@@ -756,12 +757,52 @@ def run_t4_snp_for_sample(
                 per_cell[cb]["resid_snp_llr"] = round(float(llr), 3)
 
     n_flagged_final = int(np.sum(flags)) if res["n_hom_snps"] >= 200 else 0
-    high_foreign_warn = (len(ev_eval) > 0) and (n_flagged_final / float(len(ev_eval)) > 0.50)
+    eval_cbs = ev_eval["cb"].astype(str).to_numpy()
+    eval_rpus = ev_eval["rpu"].to_numpy(dtype=np.float64) if "rpu" in ev_eval.columns else np.zeros(len(ev_eval), dtype=np.float64)
+    excl_set = rpu_flagged_cbs or set()
+    base_non_excl = np.array([c not in excl_set for c in eval_cbs], dtype=bool)
+    if rpu_gmm_active:
+        non_excl_mask = base_non_excl
+        high_rpu_eval_active = True
+    else:
+        rpu_pool = eval_rpus[base_non_excl] if np.any(base_non_excl) else eval_rpus
+        q90_rpu_eval = float(np.quantile(rpu_pool, 0.90)) if rpu_pool.size > 0 else 0.0
+        med_rpu_eval = float(np.median(rpu_pool)) if rpu_pool.size > 0 else 0.0
+        if q90_rpu_eval >= 4.0:
+            # Shallow / GMM-disabled library with measurable RPU spread: restrict inversion denominator
+            # to relatively high-RPU cells so >25% low-RPU foreign contamination never falsely trips circuit breaker.
+            rpu_floor = max(3.0, 0.5 * med_rpu_eval)
+            non_excl_mask = base_non_excl & (eval_rpus >= rpu_floor)
+            high_rpu_eval_active = True
+        else:
+            non_excl_mask = np.zeros(len(eval_cbs), dtype=bool)
+            high_rpu_eval_active = False
+
+    n_high_rpu_cells = int(np.sum(non_excl_mask))
+    n_high_rpu_snp_flagged = int(np.sum(flags & non_excl_mask)) if res["n_hom_snps"] >= 200 else 0
+    frac_high_rpu_snp = (n_high_rpu_snp_flagged / float(n_high_rpu_cells)) if n_high_rpu_cells > 0 else 0.0
+    frac_total_snp = (n_flagged_final / float(len(ev_eval))) if len(ev_eval) > 0 else 0.0
+
+    # Host-consensus inversion / 2-donor spike-in mixture circuit breaker:
+    # On single-donor libraries, non-traceable high-RPU native cells have ~0% T4 SNP discordance,
+    # whereas on 2-donor cell-line spike-in mixtures (e.g. cell line + PBMC) or inverted-seed libraries,
+    # a large high-RPU subpopulation (>25%, >=30 cells) appears SNP-discordant against bulk consensus.
+    if high_rpu_eval_active:
+        snp_host_inversion_detected = bool(
+            (n_high_rpu_snp_flagged >= 30 and frac_high_rpu_snp > 0.25)
+            or (frac_total_snp > 0.50 and frac_high_rpu_snp > 0.15)
+        )
+    else:
+        snp_host_inversion_detected = bool(frac_total_snp > 0.50)
+
+    high_foreign_warn = bool(snp_host_inversion_detected or (frac_total_snp > 0.50))
     if high_foreign_warn:
         print(
             f"[WARNING] {sample}: T4 SNP flagged {n_flagged_final}/{len(ev_eval)} "
-            f"({100.0 * n_flagged_final / len(ev_eval):.1f}%) cells; on an extreme shallow >80% foreign library "
-            f"this may indicate host-seed inversion — please review audit/snp_thirdparty_summary.tsv.",
+            f"({100.0 * frac_total_snp:.1f}%) total cells and "
+            f"{n_high_rpu_snp_flagged}/{n_high_rpu_cells} ({100.0 * frac_high_rpu_snp:.1f}%) "
+            f"non-traceable/high-RPU cells; host-seed inversion or multi-donor spike-in mixture suspected "
+            f"(snp_host_inversion_detected={snp_host_inversion_detected}) — review audit/snp_thirdparty_summary.tsv.",
             file=sys.stderr,
         )
     host_hom_genotypes: Dict[Tuple[str, int], int] = {}
@@ -783,6 +824,10 @@ def run_t4_snp_for_sample(
         "min_site_vaf": float(min_site_vaf),
         "llr_thresh": float(llr_thresh),
         "n_snp_flagged": n_flagged_final,
+        "n_high_rpu_cells": n_high_rpu_cells,
+        "n_high_rpu_snp_flagged": n_high_rpu_snp_flagged,
+        "frac_high_rpu_snp": round(float(frac_high_rpu_snp), 5),
+        "snp_host_inversion_detected": bool(snp_host_inversion_detected),
         "high_foreign_fraction_warning": bool(high_foreign_warn),
         "wall_sec": round(time.time() - t0, 2),
         "_host_hom_genotypes": host_hom_genotypes,

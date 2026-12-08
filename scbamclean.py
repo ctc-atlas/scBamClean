@@ -42,6 +42,7 @@ from v040_thirdparty_snp import (  # noqa: E402
 )
 
 VERSION = "0.4.1"
+SPIKE_IN_SAMPLE_TYPES = {"spike_in_mixture", "two_donor_mixture", "multi_donor", "spike_in"}
 
 
 @dataclass
@@ -52,6 +53,7 @@ class SampleSpec:
     raw_matrix_dir: Optional[Path]
     filtered_matrix_dir: Optional[Path]
     cell_reads_stats: Optional[Path]
+    sample_type: str = "standard"
 
 
 def normalize_cb_str(s: str) -> str:
@@ -211,6 +213,7 @@ def parse_manifest(manifest_path: Path, infer_family: bool = False) -> List[Samp
             mat_root / "filtered" if mat_root and (mat_root / "filtered").exists() else None
         )
         crs = _resolve_manifest_path(row.get("cell_reads_stats", ""), base_dir)
+        stype = str(row.get("sample_type", "")).strip().lower() or "standard"
 
         specs.append(
             SampleSpec(
@@ -220,6 +223,7 @@ def parse_manifest(manifest_path: Path, infer_family: bool = False) -> List[Samp
                 raw_matrix_dir=raw_dir,
                 filtered_matrix_dir=filt_dir,
                 cell_reads_stats=crs,
+                sample_type=stype,
             )
         )
     if not specs:
@@ -1203,8 +1207,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
 
     want_bam_foreign_drop = args.drop_foreign_barcodes or args.purge_foreign_barcodes_in_bam
     want_mat_foreign_drop = args.drop_foreign_barcodes
-    want_untraced_gmm_drop = args.drop_untraced_low_rpu_barcodes or args.drop_thirdparty_joint
-    want_snp_drop = args.drop_snp_flagged or args.drop_thirdparty_joint
+    want_untraced_gmm_drop = args.drop_untraced_low_rpu_barcodes or args.drop_thirdparty_union
+    want_snp_only_drop = args.drop_snp_flagged or args.drop_thirdparty_union
+    want_joint_and_drop = bool(args.drop_thirdparty_joint)
     want_rescue_host = bool(args.rescue_snp_host)
     if want_rescue_host and not args.enable_t4_snp:
         raise SystemExit("--rescue-snp-host requires --enable-t4-snp")
@@ -1329,12 +1334,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
                         rescue_excl_mol_tmp.unlink(missing_ok=True)
                         rescue_excl_mol_tmp = None
 
+                gmm_status_s = str(rpu_gmm_summary_by_sample.get(spec.sample, {}).get("model_status", ""))
+                rpu_gmm_active_s = gmm_status_s in ("bimodal_active", "bimodal_low_anchor")
                 s_sum, s_cells = run_t4_snp_for_sample(
                     sample=spec.sample,
                     bam_path=spec.bam,
                     cell_df=sub_df[["cb", "umis", "rpu"]],
                     bam_cb_map=cb_map,
                     rpu_flagged_cbs=seed_excl_cbs if seed_excl_cbs else None,
+                    rpu_gmm_active=rpu_gmm_active_s,
                     t4_vcf=t4_vcf,
                     t4_bin=t4_bin,
                     threads=args.scan_threads,
@@ -1417,6 +1425,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
 
     rescued_count_by_sample: Dict[str, int] = defaultdict(int)
     gmm_guarded_count_by_sample: Dict[str, int] = defaultdict(int)
+    snp_drop_aborted_by_sample: Dict[str, bool] = {}
     want_gmm_snp_host_guard = not bool(getattr(args, "no_gmm_snp_host_guard", False))
     gmm_guard_min_hom = int(getattr(args, "gmm_host_guard_min_hom_sites", 50))
     gmm_guard_max_disc = float(getattr(args, "gmm_host_guard_max_disc_rate", 0.02))
@@ -1424,6 +1433,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
     for s in specs:
         cell_tot = cell_tot_df_by_sample[s.sample]
         if cell_tot.empty:
+            snp_drop_aborted_by_sample[s.sample] = False
             continue
 
         filt_cbs = filtered_cbs_by_sample[s.sample]
@@ -1431,6 +1441,35 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
         gmm_sum = rpu_gmm_summary_by_sample[s.sample]
         gmm_post = rpu_gmm_post_by_sample[s.sample]
         rpu_cap = float(gmm_sum.get("effective_rpu_cap", 0.0))
+
+        # Per-sample host-inversion / multi-donor spike-in circuit breaker:
+        # Abort single-donor SNP dropping AND disable gmm_snp_host_guard whenever host-consensus
+        # inversion is detected or manifest declares `sample_type=spike_in_mixture`.
+        s_snp_sum = snp_summary_by_sample.get(s.sample, {})
+        inv_detected = bool(s_snp_sum.get("snp_host_inversion_detected", False))
+        is_spike_mix = s.sample_type in SPIKE_IN_SAMPLE_TYPES
+        snp_drop_aborted = bool((inv_detected or is_spike_mix) and not args.allow_snp_drop_on_inversion)
+        # Never trust an inverted or 2-donor-mixture SNP consensus to guard low-RPU ghosts.
+        eff_gmm_snp_host_guard = bool(want_gmm_snp_host_guard and not inv_detected and not is_spike_mix)
+        if snp_drop_aborted and (inv_detected or args.enable_t4_snp or want_snp_only_drop or want_joint_and_drop):
+            reason = "sample_type=" + s.sample_type if is_spike_mix else "host_consensus_inversion"
+            guard_note = "; gmm_snp_host_guard disabled" if want_gmm_snp_host_guard else ""
+            print(
+                f"[CIRCUIT-BREAKER] {s.sample}: disabling single-donor T4-SNP barcode dropping ({reason}; "
+                f"high-RPU SNP-flagged={s_snp_sum.get('n_high_rpu_snp_flagged', 0)}/{s_snp_sum.get('n_high_rpu_cells', 0)}"
+                f"{guard_note}). Traceable molecule/barcode cleaning and RPU-GMM remain active.",
+                file=sys.stderr,
+            )
+        elif (inv_detected or is_spike_mix) and want_gmm_snp_host_guard and not eff_gmm_snp_host_guard:
+            print(
+                f"[CIRCUIT-BREAKER] {s.sample}: disabling gmm_snp_host_guard on inverted/spike-in sample "
+                f"(even with --allow-snp-drop-on-inversion).",
+                file=sys.stderr,
+            )
+        snp_drop_aborted_by_sample[s.sample] = snp_drop_aborted
+        if s.sample in snp_summary_by_sample:
+            snp_summary_by_sample[s.sample]["sample_type"] = s.sample_type
+            snp_summary_by_sample[s.sample]["snp_drop_aborted_host_inversion"] = bool(snp_drop_aborted)
 
         # Build Stage 4 audit barcode universe:
         #   - all STARsolo `filtered` barcodes (or `umis >= 3` when filtered_matrix_dir is absent), PLUS
@@ -1512,12 +1551,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
             elif n_purged_umis > 0:
                 bclass = "has_foreign_molecules"
                 if gmm_flag and snp_flag:
-                    rec_action = "drop_untraced_joint_rpu_snp"
+                    if snp_drop_aborted:
+                        rec_action = "drop_untraced_low_rpu_gmm" if want_untraced_gmm_drop else "review_low_rpu_snp_aborted"
+                    else:
+                        rec_action = "drop_untraced_joint_rpu_snp"
                 elif snp_flag:
-                    rec_action = "drop_untraced_snp_foreign"
+                    rec_action = "review_snp_inversion_aborted" if snp_drop_aborted else "drop_untraced_snp_foreign"
                 elif gmm_flag:
                     if (
-                        want_gmm_snp_host_guard
+                        eff_gmm_snp_host_guard
                         and in_filtered
                         and snp_n_hom >= gmm_guard_min_hom
                         and snp_disc_rate <= gmm_guard_max_disc
@@ -1526,6 +1568,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
                         gmm_host_guarded = True
                         n_gmm_guarded_for_sample += 1
                         rec_action = "keep_low_rpu_host_review"
+                    elif snp_drop_aborted and not want_untraced_gmm_drop:
+                        rec_action = "review_low_rpu_snp_aborted"
                     else:
                         rec_action = "drop_untraced_low_rpu_gmm"
                 else:
@@ -1533,13 +1577,16 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
             elif is_shallow or gmm_flag or snp_flag:
                 bclass = "snp_untraced_foreign" if (snp_flag and not is_shallow and not gmm_flag) else "low_depth_untraced"
                 if gmm_flag and snp_flag:
-                    rec_action = "drop_untraced_joint_rpu_snp"
+                    if snp_drop_aborted:
+                        rec_action = "drop_untraced_low_rpu_gmm" if want_untraced_gmm_drop else "review_low_rpu_snp_aborted"
+                    else:
+                        rec_action = "drop_untraced_joint_rpu_snp"
                     n_untraced_gmm_for_sample += 1
                 elif snp_flag:
-                    rec_action = "drop_untraced_snp_foreign"
+                    rec_action = "review_snp_inversion_aborted" if snp_drop_aborted else "drop_untraced_snp_foreign"
                 elif gmm_flag:
                     if (
-                        want_gmm_snp_host_guard
+                        eff_gmm_snp_host_guard
                         and in_filtered
                         and snp_n_hom >= gmm_guard_min_hom
                         and snp_disc_rate <= gmm_guard_max_disc
@@ -1549,7 +1596,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
                         n_gmm_guarded_for_sample += 1
                         rec_action = "keep_low_rpu_host_review"
                     else:
-                        rec_action = "drop_untraced_low_rpu_gmm"
+                        rec_action = (
+                            "review_low_rpu_snp_aborted"
+                            if (snp_drop_aborted and not want_untraced_gmm_drop)
+                            else "drop_untraced_low_rpu_gmm"
+                        )
                         n_untraced_gmm_for_sample += 1
                 else:
                     rec_action = "review_low_depth"
@@ -1557,7 +1608,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
                 bclass = "clean"
                 rec_action = "keep"
 
-            tp_joint_flag = bool((gmm_flag and not gmm_host_guarded) or snp_flag)
+            # `thirdparty_joint_flag` is strict intersection (AND); `thirdparty_union_flag` is OR.
+            tp_joint_flag = bool((gmm_flag and not gmm_host_guarded) and snp_flag)
+            tp_union_flag = bool((gmm_flag and not gmm_host_guarded) or snp_flag)
 
             # Optional host rescue: traceable-foreign by molecule share, but post-purge residual
             # molecules (excluding Stage 3 traced molecules) are strongly host-genotyped against
@@ -1623,7 +1676,25 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
                 if not has_clean_native_cell:
                     drop_matrix_barcodes_by_sample[s.sample].add(cb)
 
-            if snp_flag and want_snp_drop and not snp_host_rescued:
+            # Strict joint intersection drop (`--drop-thirdparty-joint`): BOTH unguarded RPU-GMM AND T4-SNP
+            if tp_joint_flag and want_joint_and_drop and not snp_drop_aborted and not snp_host_rescued:
+                joint_drop_lanes: Set[str] = set()
+                if gmm_lanes:
+                    joint_drop_lanes.update(gmm_lanes)
+                elif bclass == "traceable_foreign_barcode" and contam_lanes:
+                    joint_drop_lanes.update(contam_lanes)
+                else:
+                    joint_drop_lanes = {ln for ln, _, _ in cb_lane_entries}
+                for ln in joint_drop_lanes:
+                    contam_lanes.add(ln)
+                    drop_bam_lane_barcodes_by_sample[s.sample].add((ln, cb))
+                clean_native_umis = sum(lu for ln, lu, lr in cb_lane_entries if ln not in contam_lanes)
+                has_clean_native_cell = (clean_native_umis >= 200) and (clean_native_umis >= 0.50 * n_umis)
+                if not has_clean_native_cell:
+                    drop_matrix_barcodes_by_sample[s.sample].add(cb)
+
+            # Single-signal T4-SNP drop (`--drop-snp-flagged` / `--drop-thirdparty-union`), circuit-breaker protected
+            if snp_flag and want_snp_only_drop and not snp_drop_aborted and not snp_host_rescued:
                 # Respect lane localization when RPU-GMM or Stage 3 traceable-foreign already isolated
                 # the contaminated physical lane(s), so uncontaminated sibling lanes remain protected.
                 if gmm_flag and want_untraced_gmm_drop and gmm_lanes:
@@ -1666,6 +1737,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
                     "resid_snp_disc_rate": resid_snp_disc_rate,
                     "resid_snp_llr": resid_snp_llr,
                     "thirdparty_joint_flag": tp_joint_flag,
+                    "thirdparty_union_flag": tp_union_flag,
+                    "snp_drop_aborted_host_inversion": snp_drop_aborted,
                     "gmm_snp_host_guarded": gmm_host_guarded,
                     "snp_host_rescued": snp_host_rescued,
                     "matrix_dropped": cb in drop_matrix_barcodes_by_sample[s.sample],
@@ -1680,6 +1753,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
         rescued_count_by_sample[s.sample] = n_rescued_for_sample
         gmm_guarded_count_by_sample[s.sample] = n_gmm_guarded_for_sample
 
+    # Rewrite snp_thirdparty_summary.tsv with circuit-breaker fields populated
+    if args.enable_t4_snp and snp_summary_by_sample:
+        snp_sum_rows = [snp_summary_by_sample[s.sample] for s in specs if s.sample in snp_summary_by_sample]
+        pd.DataFrame(snp_sum_rows).to_csv(audit_dir / "snp_thirdparty_summary.tsv", sep="\t", index=False)
+
     rpu_gmm_df = pd.DataFrame(rpu_gmm_summaries)
     rpu_gmm_df.to_csv(audit_dir / "rpu_mixture_summary.tsv", sep="\t", index=False)
     rpu_gmm_lane_df = pd.DataFrame(rpu_gmm_lane_summaries)
@@ -1691,7 +1769,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
         "top_foreign_source_family", "top_foreign_source_umis", "rpu_gmm_posterior_low",
         "rpu_gmm_flag", "snp_n_hom_sites", "snp_n_disc_sites", "snp_disc_rate", "snp_llr",
         "snp_foreign_flag", "resid_snp_n_hom_sites", "resid_snp_n_disc_sites",
-        "resid_snp_disc_rate", "resid_snp_llr", "thirdparty_joint_flag", "gmm_snp_host_guarded",
+        "resid_snp_disc_rate", "resid_snp_llr", "thirdparty_joint_flag", "thirdparty_union_flag",
+        "snp_drop_aborted_host_inversion", "gmm_snp_host_guarded",
         "snp_host_rescued", "matrix_dropped", "contaminated_lanes", "barcode_status",
         "recommended_filter_action",
     ]
@@ -1942,11 +2021,14 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
             "filtered_umis_end": filt_mat_stats.get("end_umis", -1),
             "filtered_umis_subtracted": filt_mat_stats.get("subtracted_umis", -1),
             "filtered_unmatched_purged_umis": filt_mat_stats.get("unmatched_purged_umis", -1),
+            "sample_type": spec.sample_type,
             "rpu_gmm_status": gsum["model_status"],
             "failed_all_foreign_suspect": bool(gsum.get("failed_all_foreign_suspect", False)),
             "rpu_gmm_flagged_untraced_barcodes": gsum.get("n_untraced_low_rpu_cells", 0),
             "snp_status": snp_summary_by_sample.get(spec.sample, {}).get("snp_status", "disabled"),
             "snp_flagged_barcodes": int(snp_summary_by_sample.get(spec.sample, {}).get("n_snp_flagged", 0)),
+            "snp_host_inversion_detected": bool(snp_summary_by_sample.get(spec.sample, {}).get("snp_host_inversion_detected", False)),
+            "snp_drop_aborted_host_inversion": bool(snp_drop_aborted_by_sample.get(spec.sample, False)),
             "gmm_snp_host_guarded_barcodes": int(gmm_guarded_count_by_sample.get(spec.sample, 0)),
             "snp_host_rescued_barcodes": int(rescued_count_by_sample.get(spec.sample, 0)),
             "clean_bam_path": clean_bam_path_str,
@@ -2006,6 +2088,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
         },
         "drop_snp_flagged": args.drop_snp_flagged,
         "drop_thirdparty_joint": args.drop_thirdparty_joint,
+        "drop_thirdparty_union": args.drop_thirdparty_union,
+        "allow_snp_drop_on_inversion": bool(args.allow_snp_drop_on_inversion),
+        "snp_drop_aborted_samples": sorted(
+            [sn for sn, ab in snp_drop_aborted_by_sample.items() if ab]
+        ),
         "out_bam_mode": out_bam_mode,
         "matrix_mode": getattr(args, "matrix_mode", "deduct"),
         "platform": getattr(args, "platform", "auto"),
@@ -2153,12 +2240,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--drop-snp-flagged",
         action="store_true",
-        help="Also drop T4-SNP-flagged cross-donor third-party barcodes from BAM/index and filtered_clean/",
+        help="Also drop T4-SNP-flagged cross-donor third-party barcodes from BAM/index and filtered_clean/ (protected by host-inversion circuit breaker)",
     )
     p.add_argument(
         "--drop-thirdparty-joint",
         action="store_true",
-        help="Drop both Q90-anchor RPU and T4-SNP third-party flagged barcodes (shorthand for --drop-untraced-low-rpu-barcodes + --drop-snp-flagged)",
+        help="Drop third-party barcodes confirmed by BOTH unguarded RPU-GMM AND T4-SNP (strict intersection; protects 2-donor spike-in high-RPU native cells)",
+    )
+    p.add_argument(
+        "--drop-thirdparty-union",
+        action="store_true",
+        help="Drop third-party barcodes flagged by EITHER unguarded RPU-GMM OR T4-SNP (shorthand for --drop-untraced-low-rpu-barcodes + --drop-snp-flagged; still protected by host-inversion circuit breaker)",
+    )
+    p.add_argument(
+        "--allow-snp-drop-on-inversion",
+        action="store_true",
+        help="Override the safety circuit breaker that aborts T4-SNP dropping on host-consensus inversion or spike_in_mixture samples",
     )
 
     # TODO 5 & v0.4.0: Zero-BAM-bloat 1-bit read mask index & lightweight SNP-slice BAM mode

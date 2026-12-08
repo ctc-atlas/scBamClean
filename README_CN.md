@@ -27,7 +27,7 @@
    当同泳道上的污染来源样本不在本地清单中时，工具结合两类单样本特征识别可疑外来细胞：
    - **测序深度分布（RPU）模型**：外来串扰细胞在接收样本中往往呈现明显偏低的每分子读段数（reads/UMI）。模型以样本 90 分位深度作为活跃门限（避免重污染导致中位数塌陷而漏检），拟合对数深度双峰分布；对深度较高但污染比例很低（约 0.2%–1%）的样本，进一步用受限锚点模型检出低深度离群群；若整体细胞均处于极低深度（中位 `< 1.5×` 且 90 分位 `< 2.2×`），则记录全外源空库提示。
    - **外显子 SNP 基因型模型（`--enable-t4-snp`）**：通过顺序流式扫描引擎 `t4_fast_pileup` 统计内置 29.5 万个 hg38 常见外显子 SNP 位点在各细胞中的等位基因计数（对非可溯源外源宿主细胞自动跳过 Stage 3 已确认的跨样本污染分子，避免高串扰宿主细胞误触发 SNP 标记，同时保留可溯源外源细胞的交叉印证），经两轮迭代建立宿主一致基因型后，计算每个细胞在宿主纯合位点上的错配率与对数似然比（默认要求位点内非宿主等位基因比例 `VAF ≥ 0.5` 以过滤偶发单读段噪声；宿主杂合位点仅作为支持宿主身份的保护性证据，避免肿瘤样本因杂合性缺失 LOH 产生误判）。
-   - **未溯源低 RPU 的 T4 SNP 强宿主保护（`v0.4.1` 默认开启）**：当启用 `--enable-t4-snp` 且某个细胞**无四元组溯源**、仅因 RPU 混合模型触发低深度标记、未触发 SNP 异源标记，但 T4 SNP 压倒性证实其为本人纯宿主基因型（默认 `snp_n_hom_sites ≥ 50`、`snp_disc_rate ≤ 0.02`、`snp_llr ≤ -8.0`，相当于 >2,980:1 宿主后验优势）时，不盲目整条码删除，而是保留并标记为 `keep_low_rpu_host_review`（`gmm_snp_host_guarded = True`）；该保护绝不覆盖已有四元组分子证据的 `traceable_foreign_barcode` 或已触发 `snp_foreign_flag` 的细胞，如需关闭可加 `--no-gmm-snp-host-guard`。
+   - **未溯源低 RPU 的 T4 SNP 强宿主保护（`v0.4.1` 默认开启）**：当启用 `--enable-t4-snp` 且某个细胞**无四元组溯源**、仅因 RPU 混合模型触发低深度标记、未触发 SNP 异源标记，但 T4 SNP 压倒性证实其为本人纯宿主基因型（默认 `snp_n_hom_sites ≥ 50`、`snp_disc_rate ≤ 0.02`、`snp_llr ≤ -8.0`，相当于 >2,980:1 宿主后验优势）时，不盲目整条码删除，而是保留并标记为 `keep_low_rpu_host_review`（`gmm_snp_host_guarded = True`）；该保护绝不覆盖已有四元组分子证据的 `traceable_foreign_barcode` 或已触发 `snp_foreign_flag` 的细胞，且在触发宿主共识翻转或声明 `sample_type=spike_in_mixture` 时自动停用（防止翻转共识放行低 RPU 鬼细胞）；亦可手动加 `--no-gmm-snp-host-guard` 关闭。
 
 4. **输出污染索引、洁净矩阵与审计报告**  
    根据上述分子级与细胞级结果，按物理泳道作用域生成 `<sample>.read_mask.bin.gz`（对多泳道合库样本只清理受污染泳道上的读段，不影响干净泳道），随后通过 `recount` 或 `deduct` 生成 `raw_clean/`、`filtered_clean/` 及完整的样本/样本对/细胞级审计表。
@@ -53,7 +53,7 @@ conda activate scbamclean
 # 编译三个 C++17 组件：bam_decontam_engine、t4_fast_pileup、bam_recount_engine
 bash build.sh
 
-# 运行内置 4 样本微缩测试集（含核心守恒与 v0.4.1 全部 8 项功能回归，约 35 秒）
+# 运行内置 4 样本微缩测试集（含核心守恒与全部 9 项功能回归，约 35 秒）
 bash test_demo.sh
 ```
 
@@ -86,6 +86,7 @@ bash test_demo.sh
 - **已知边界**：
   - 缺乏同泳道来源 BAM 时，单样本方法只能以整细胞为粒度清除外源细胞，无法逐分子剥离零星混入宿主细胞内部的串扰分子，也无法区分来自同一供体不同组织（如配对血液与胸水）的同基因型串扰；
   - 同供体不同捕获管之间的极少数物理条形码碰撞细胞默认不做 `--rescue-snp-host` 救援（因基因型一致，防止同供体异组织串扰漏网）；
+  - **双供体加标对照边界**：当高 RPU 非可溯源细胞 SNP 错配比例 `> 25%`（且 `≥ 30` 细胞）时，自动宿主共识翻转熔断会中止单供体 T4-SNP 删除并停用 `gmm_snp_host_guard`；若加标少数群体占比 `< 25%`（如 5%–20% 细胞系混入健康血），请在 `manifest.tsv` 中显式声明 `sample_type=spike_in_mixture` 或使用严格交集 `--drop-thirdparty-joint`（切勿对未声明的 `< 25%` 加标样使用 `--drop-thirdparty-union` 或 `--drop-snp-flagged`）；
   - 极少数跨供体物理双细胞嵌合体被 `--rescue-snp-host` 豁免后，可能仍残余少量未命中共享四元组的外来分子，建议下游保持常规 CellBender 与 doublet 质控。
 
 ---
@@ -102,6 +103,7 @@ bash test_demo.sh
 | **推荐** | `raw_matrix_dir`（如 `2.matrix/raw/`） | 含 `barcodes.tsv.gz`、`features.tsv.gz`、`matrix.mtx.gz`；开启 `--matrix-mode recount` 精确重算洁净 `raw_clean/` 矩阵时必需，用于保留完整空液滴背景衔接 CellBender 0.3.2。 |
 | **推荐** | `filtered_matrix_dir`（如 `2.matrix/filtered/`） | 用于界定真实细胞集合（锚点细胞、RPU 混合模型、T4 SNP 扫描、整条码过滤与 `filtered_clean/` 直出）。若目录结构为 `<dir>/raw` 与 `<dir>/filtered`，也可只填一列 `matrix_dir` 自动识别。 |
 | **推荐** | `family` | 同一次微流控捕获拆分出的平行文库或重测重复**必须填同一 `family`**，避免互相误删；不同独立捕获样本填各自样本名即可。 |
+| **可选** | `sample_type` | 默认 `standard`。对已知双供体细胞系加标对照（尤其是 `< 25%` 少数群体加标样）设为 `spike_in_mixture`（亦兼容 `two_donor_mixture`、`multi_donor`、`spike_in`），显式关闭单供体 T4-SNP 删除门控与 `gmm_snp_host_guard`。 |
 | **内置（免准备）** | `panels/T4_exon_all.hg38.vcf.gz` | 工具自带的 hg38 29.5 万常见外显子 SNP 面板，开启 `--enable-t4-snp` / `--rescue-snp-host` 时默认自动加载（仅切换参考基因组或自定义物种时需 `--t4-vcf`）。 |
 | **下游可选** | CellBender `.h5` / 人群 1000G SNP VCF | 跑完 CellBender 0.3.2 后，用 `<sample>_out_filtered.h5` + `audit/barcode_audit.tsv` 跑 `post_cellbender_filter.py`；衔接 `cellsnp-lite` / Numbat 时，用原只读 BAM + `<sample>.read_mask.bin.gz` + 全基因组常见人群 SNP VCF（如 `genome1K.phase3.SNP_AF5e2.chr1toX.hg38.sorted.vcf.gz`）跑 `prepare_pileup_inputs.py`。 |
 
@@ -163,7 +165,8 @@ python3 scbamclean.py \
   - `--out-bam-mode index_only`：仅写出数 MB 的 1-bit 掩码 `<sample>.read_mask.bin.gz`，不重写百 GB BAM（需还原干净 BAM 时用 `bam_decontam_engine apply-index` 流式输出或按 SNP 切片）。
   - `--matrix-mode recount --platform auto`：自动识别达普/新格元，结合原 BAM 与 1-bit 掩码精确重算 `raw_clean/`（保留全部空液滴条码供 CellBender）与 `filtered_clean/`（快速近似扣减可改为 `--matrix-mode deduct`）。
   - `--drop-foreign-barcodes --purge-foreign-barcodes-in-bam`：按物理泳道清除通过细胞过滤的可溯源外源条码（多泳道合库样本不伤干净姊妹泳道）。
-  - `--enable-t4-snp --drop-thirdparty-joint`：启用内置 hg38 T4 外显子 SNP 面板与 RPU 混合模型，联合拦截同泳道未入单的第三方客户数据污染（非人参考基因组去掉 `--enable-t4-snp` 即可）。
+  - `--enable-t4-snp --drop-thirdparty-joint`：启用内置 hg38 T4 外显子 SNP 面板与 RPU 混合模型，采用**严格双信号交集（AND：未受保护 RPU-GMM AND T4-SNP）**拦截未入单第三方污染，避免仅凭单供体 SNP 误删双供体加标样的高 RPU 原生细胞（非人参考基因组去掉 `--enable-t4-snp` 即可）。
+  - `--drop-thirdparty-union`（可选 OR 模式）：显式等价于 `--drop-untraced-low-rpu-barcodes --drop-snp-flagged`（RPU-GMM 或 T4-SNP 任一命中即删）；仍受宿主共识翻转 / `sample_type=spike_in_mixture` 自动熔断保护（仅显式加 `--allow-snp-drop-on-inversion` 时覆盖）。
   - `--rescue-snp-host`（可选，零患者 ID）：在同一次 BAM 扫描中对可溯源候选细胞计算剔除 Stage 3 污染分子后的残余分子 SNP 得分（`resid_snp_*`），并直接比对各样本 Pass-2 宿主纯合 T4 SNP 基因型（`audit/sample_genotype_concordance.tsv`，实测同源对相反纯合率 `0.000%`、异源对 `3.1%–8.6%`）；仅当全部溯源来源均经基因型确认为异源（共享纯合 `≥ 200` 且相反纯合率 `≥ 3%`）且残余分子强支持宿主（`resid_snp_n_hom_sites ≥ 100`、`resid_snp_disc_rate ≤ 0.02`、`resid_snp_llr ≤ -10.0`、残余 UMI `≥ 300`、未触发 RPU 低值）时豁免整条码删除（分子级污染仍清除）。
 - **多污染泳道合库样本补充**：若同一样本跨多条受污染泳道分别跑完去污染，用 `./bam_decontam_engine merge-index --bam <orig.bam> --in-index <maskA> --in-index <maskB> --out-index <merged.bin.gz>` 按位合并掩码后，再运行一次 `bam_recount_engine` 即可生成最终洁净矩阵。
 
@@ -197,7 +200,7 @@ python3 scbamclean.py \
 
 ### 下游衔接（两种模式通用）：CellBender 0.3.2 与 `cellsnp-lite` / Numbat
 
-1. **衔接 CellBender 0.3.2**：将 `samples/<sample>/matrix/raw_clean/` 送入 CellBender 0.3.2，再用 `post_cellbender_filter.py` 过滤 CellBender 产物中残余外源细胞（`--follow-audit-drop` 自动对齐主流程 `matrix_dropped`，尊重多泳道保护与强宿主豁免，并继续拦截 CellBender 新捞回的非 `filtered` 外源液滴）：
+1. **衔接 CellBender 0.3.2**：将 `samples/<sample>/matrix/raw_clean/` 送入 CellBender 0.3.2，再用 `post_cellbender_filter.py` 过滤 CellBender 产物中残余外源细胞（默认尊重 `snp_host_rescued` 与 `snp_drop_aborted_host_inversion` 熔断保护，即使不加 `--follow-audit-drop` 也不会误删加标样原生细胞；如需覆盖熔断可加 `--allow-snp-drop-on-inversion`；加 `--follow-audit-drop` 进一步对齐主流程 `matrix_dropped` 与多泳道保护并继续拦截 CellBender 新捞回的非 `filtered` 外源液滴）：
 
 ```bash
 python3 post_cellbender_filter.py \
@@ -283,10 +286,12 @@ decontam_out/
 - `rpu_gmm_posterior_low` / `rpu_gmm_flag`：RPU 模型低深度后验概率及标记结果。
 - `snp_n_hom_sites` / `snp_disc_rate` / `snp_llr` / `snp_foreign_flag`：覆盖的宿主纯合 SNP 位点数、错配率（`VAF ≥ 0.5`）、对数似然比及 SNP 标记结果。
 - `resid_snp_n_hom_sites` / `resid_snp_disc_rate` / `resid_snp_llr`：启用 `--rescue-snp-host` 时，对跨供体可溯源候选细胞剔除 Stage 3 污染分子后计算的残余分子宿主 SNP 统计。
-- `thirdparty_joint_flag`：经强宿主保护后，RPU 或 SNP 任一触发的最终第三方删除标记。
-- `gmm_snp_host_guarded`：是否触发 `v0.4.1` 未溯源低 RPU 强宿主 SNP 保护（`keep_low_rpu_host_review`）。
+- `thirdparty_joint_flag`：严格双信号交集（AND）第三方标记（`未受保护 RPU-GMM AND T4-SNP`），对应 `--drop-thirdparty-joint`，防止仅凭单供体 SNP 误删双供体加标样的高 RPU 原生细胞。
+- `thirdparty_union_flag`：并集（OR）第三方标记（`未受保护 RPU-GMM OR T4-SNP`），对应 `--drop-thirdparty-union`。
+- `snp_drop_aborted_host_inversion`：该样本是否因宿主共识翻转检测或 `sample_type=spike_in_mixture` 熔断中止了单供体 T4-SNP 整条码删除（`post_cellbender_filter.py` 同步遵守）。
+- `gmm_snp_host_guarded`：是否触发 `v0.4.1` 未溯源低 RPU 强宿主 SNP 保护（`keep_low_rpu_host_review`；共识翻转或 `spike_in_mixture` 样本上自动停用）。
 - `snp_host_rescued` / `matrix_dropped`：是否触发可溯源强宿主 SNP 豁免，以及主流程最终是否将该条码从 `filtered_clean/` 删除。
-- `barcode_status` / `recommended_filter_action`：细胞分类结果与建议处理方式。
+- `barcode_status` / `recommended_filter_action`：细胞分类结果与建议处理方式（含 `review_snp_inversion_aborted`、`review_low_rpu_snp_aborted`）。
 
 ---
 

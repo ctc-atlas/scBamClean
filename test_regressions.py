@@ -139,20 +139,24 @@ def main() -> None:
             text=True,
         )
         assert bad_proc.returncode != 0, "apply-index failed to reject mismatched BAM!"
-        print("[PASS 1/8] index_only zero-BAM rewrite + apply-index exact SAM SHA256 + mismatch guard")
+        print("[PASS 1/9] index_only zero-BAM rewrite + apply-index exact SAM SHA256 + mismatch guard")
 
         # -----------------------------------------------------------------
-        # Test 2: T4 SNP audit columns + post_cellbender_filter --drop-thirdparty-joint
+        # Test 2: T4 SNP audit columns + post_cellbender_filter joint vs union flags
         # -----------------------------------------------------------------
         assert (out_idx / "audit" / "snp_thirdparty_summary.tsv").exists()
         aud = pd.read_csv(out_idx / "audit" / "barcode_audit.tsv", sep="\t")
-        for col in ["snp_n_hom_sites", "snp_n_disc_sites", "snp_disc_rate", "snp_llr", "snp_foreign_flag", "thirdparty_joint_flag"]:
-            assert col in aud.columns, f"Missing v0.4.0 audit column: {col}"
+        for col in [
+            "snp_n_hom_sites", "snp_n_disc_sites", "snp_disc_rate", "snp_llr",
+            "snp_foreign_flag", "thirdparty_joint_flag", "thirdparty_union_flag",
+            "snp_drop_aborted_host_inversion",
+        ]:
+            assert col in aud.columns, f"Missing audit column: {col}"
 
         pcb_out = tmp / "post_cb_out"
         subprocess.run(
             [
-                "python3", str(POST_CB_PY),
+                sys.executable, str(POST_CB_PY),
                 "--audit-barcode-tsv", str(out_idx / "audit" / "barcode_audit.tsv"),
                 "--sample", "RM261012-1",
                 "--matrix-dir", str(DEMO_DIR / "RM261012-1" / "matrix" / "filtered"),
@@ -162,8 +166,25 @@ def main() -> None:
             check=True,
         )
         pcb_sum = json.loads((pcb_out / "post_cellbender_filter_summary.json").read_text())
-        assert pcb_sum["drop_rpu_gmm_flagged"] is True and pcb_sum["drop_snp_flagged"] is True
-        print("[PASS 2/8] --enable-t4-snp audit schema + post_cellbender_filter --drop-thirdparty-joint")
+        assert pcb_sum["drop_thirdparty_joint"] is True
+        assert pcb_sum["drop_rpu_gmm_flagged"] is False and pcb_sum["drop_snp_flagged"] is False
+
+        pcb_out_u = tmp / "post_cb_out_union"
+        subprocess.run(
+            [
+                sys.executable, str(POST_CB_PY),
+                "--audit-barcode-tsv", str(out_idx / "audit" / "barcode_audit.tsv"),
+                "--sample", "RM261012-1",
+                "--matrix-dir", str(DEMO_DIR / "RM261012-1" / "matrix" / "filtered"),
+                "--out-dir", str(pcb_out_u),
+                "--drop-thirdparty-union",
+            ],
+            check=True,
+        )
+        pcb_sum_u = json.loads((pcb_out_u / "post_cellbender_filter_summary.json").read_text())
+        assert pcb_sum_u["drop_thirdparty_union"] is True
+        assert pcb_sum_u["drop_rpu_gmm_flagged"] is True and pcb_sum_u["drop_snp_flagged"] is True
+        print("[PASS 2/9] --enable-t4-snp audit schema + post_cellbender_filter joint (AND) vs union (OR)")
 
         # -----------------------------------------------------------------
         # Test 3: fit_rpu_mixture_v040 unit checks (Q90 fix, 0.5% anchor, failed empty)
@@ -186,7 +207,7 @@ def main() -> None:
         df_fail = pd.DataFrame({"cb": [f"c{i}" for i in range(1000)], "umis": 200, "rpu": rpu_fail})
         s_f, _ = fit_rpu_mixture_v040("failed100", df_fail)
         assert s_f["failed_all_foreign_suspect"] is True and s_f["model_status"] == "failed_all_foreign_suspect", f"Failed100 failed: {s_f}"
-        print("[PASS 3/8] fit_rpu_mixture_v040 (Q90 heavy-75% fix, 0.5% low-anchor rescue, 100%-foreign alert)")
+        print("[PASS 3/9] fit_rpu_mixture_v040 (Q90 heavy-75% fix, 0.5% low-anchor rescue, 100%-foreign alert)")
 
         # -----------------------------------------------------------------
         # Test 4: build_lane_manifests.py automatic physical lane discovery
@@ -206,7 +227,7 @@ def main() -> None:
         assert "ML150035287L1" in lanes_found and "E250222762L1" in lanes_found, f"Unexpected lanes: {lanes_found}"
         n_ml = int(lidx.loc[lidx["lane"] == "ML150035287L1", "n_samples"].iloc[0])
         assert n_ml == 4, f"Expected 4 samples on ML150035287L1, got {n_ml}"
-        print("[PASS 4/8] build_lane_manifests.py auto lane topology discovery (4 samples on ML150035287L1, 1 on E250222762L1)")
+        print("[PASS 4/9] build_lane_manifests.py auto lane topology discovery (4 samples on ML150035287L1, 1 on E250222762L1)")
 
         # -----------------------------------------------------------------
         # Test 5: --matrix-mode recount (exact C++ bam_recount_engine from read-only BAM + 1-bit mask)
@@ -288,7 +309,7 @@ def main() -> None:
         s_b = json.loads((out_rc / "samples" / "RM261012-1" / "bam_filter_stats.json").read_text())
         assert ms["total_records"] == s_a["total_in"] == s_b["total_in"]
         assert ms["merged_contaminated_reads"] >= max(s_a["removed_total"], s_b["removed_total"])
-        print("[PASS 5/8] --matrix-mode recount + merge-index bitwise OR + mismatch guard")
+        print("[PASS 5/9] --matrix-mode recount + merge-index bitwise OR + mismatch guard")
 
         # -----------------------------------------------------------------
         # Test 6: Single-sample manifest (Scene 6) + relative-path build_lane_manifests
@@ -351,7 +372,7 @@ def main() -> None:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         assert nobai_res.returncode != 0 and ".bai" in nobai_res.stderr, f"Missing .bai did not fail-fast: {nobai_res.stderr}"
-        print("[PASS 6/8] Single-sample manifest + relative-path lanes + native platform probe + fail-fast .bai guard")
+        print("[PASS 6/9] Single-sample manifest + relative-path lanes + native platform probe + fail-fast .bai guard")
 
         # -----------------------------------------------------------------
         # Test 7: Residual shadow SNP rescue + BAM-inferred genetic donor guard + --follow-audit-drop + prepare_pileup_inputs.py
@@ -563,14 +584,14 @@ def main() -> None:
         assert Path(pp_sum["barcodes_tsv"]).exists() and pp_sum["n_barcodes"] == len(kept_list)
         assert Path(pp_sum["staged_cellbender_h5"]).is_symlink()
         assert not (han_stage / "RM261008-8" / "pileup").exists(), "Stale pileup cache was not cleared!"
-        print("[PASS 7/8] Residual shadow SNP rescue + BAM genetic donor guard + --follow-audit-drop + prepare_pileup_inputs.py")
+        print("[PASS 7/9] Residual shadow SNP rescue + BAM genetic donor guard + --follow-audit-drop + prepare_pileup_inputs.py")
 
         # ------------------------------------------------------------------
         # Test 8: v0.4.1 End-to-end T4-SNP strong-host guard on untraced RPU-GMM cells
         # ------------------------------------------------------------------
         gdir = tmp / "syn_gmm_guard"
         gdir.mkdir()
-        n_g_snps = 80
+        n_g_snps = 220
         g_vcf = gdir / "g.vcf.gz"
         with gzip.open(g_vcf, "wt") as vf:
             vf.write("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=50000>\n")
@@ -592,12 +613,12 @@ def main() -> None:
         g_sam = gdir / "g.sam"
         g_recs = []
         rid = 0
-        # High-RPU host cells: 12 reads/UMI across 25 SNPs each (25 UMIs/SNP >= DP 20) + 12x RPU
+        # High-RPU host cells: 12 reads/UMI across 70 SNPs each (80*70/220 = 25.5 UMIs/SNP >= DP 20) + 12x RPU
         for ci, cb in enumerate(cbs_high_host):
-            for u in range(25):
-                k = (ci * 25 + u) % n_g_snps
+            for u in range(70):
+                k = (ci * 70 + u) % n_g_snps
                 pos1 = 1000 + k * 100 - 10
-                ub = _umi10(10000 + ci * 32 + u)
+                ub = _umi10(10000 + ci * 128 + u)
                 for dup in range(12):
                     g_recs.append((pos1, f"ML150009434L1C001R001_{rid}\t0\tchr1\t{pos1}\t255\t40M\t*\t0\t0\t{seq_ref}\t{qual_str}\tCB:Z:{cb}\tUB:Z:{ub}\tGX:Z:ENSG00000000001\n"))
                     rid += 1
@@ -660,18 +681,18 @@ def main() -> None:
             "filtered_matrix_dir": str(g_filt),
         }]).to_csv(g_man, sep="\t", index=False)
 
-        # Run A: default v0.4.1 guard ON
+        # Run A: union mode with default v0.4.1 guard ON (protects 15 low-RPU host, drops 15 foreign + 10 low-SNP)
         out_ga = gdir / "out_guard_on"
         subprocess.run(
             [
-                "python3", str(DECONTAM_PY),
+                sys.executable, str(DECONTAM_PY),
                 "--manifest", str(g_man),
                 "--out-dir", str(out_ga),
                 "--out-bam-mode", "index_only",
                 "--matrix-mode", "deduct",
                 "--enable-t4-snp",
                 "--t4-vcf", str(g_vcf),
-                "--drop-thirdparty-joint",
+                "--drop-thirdparty-union",
                 "--workers", "1", "--threads", "2", "--scan-threads", "1",
             ],
             check=True,
@@ -690,18 +711,18 @@ def main() -> None:
             kept_ga = [l.strip() for l in bf if l.strip()]
         assert len(kept_ga) == 95, f"Expected 95 kept cells (80 high-RPU + 15 guarded host), got {len(kept_ga)}"
 
-        # Run B: opt-out --no-gmm-snp-host-guard
+        # Run B: union mode with opt-out --no-gmm-snp-host-guard
         out_gb = gdir / "out_guard_off"
         subprocess.run(
             [
-                "python3", str(DECONTAM_PY),
+                sys.executable, str(DECONTAM_PY),
                 "--manifest", str(g_man),
                 "--out-dir", str(out_gb),
                 "--out-bam-mode", "index_only",
                 "--matrix-mode", "deduct",
                 "--enable-t4-snp",
                 "--t4-vcf", str(g_vcf),
-                "--drop-thirdparty-joint",
+                "--drop-thirdparty-union",
                 "--no-gmm-snp-host-guard",
                 "--workers", "1", "--threads", "2", "--scan-threads", "1",
             ],
@@ -714,9 +735,284 @@ def main() -> None:
         with gzip.open(out_gb / "samples" / "SYN_GUARD" / "matrix" / "filtered_clean" / "barcodes.tsv.gz", "rt") as bf:
             kept_gb = [l.strip() for l in bf if l.strip()]
         assert len(kept_gb) == 80, f"Expected 80 kept cells with guard off, got {len(kept_gb)}"
-        print("[PASS 8/8] v0.4.1 T4-SNP strong-host guard protects untraced low-RPU host cells while dropping foreign & low-SNP cells")
 
-        print("\n[ALL PASS] All 8 v0.4.1 regression checks succeeded!")
+        # Run C: strict joint intersection (--drop-thirdparty-joint) drops ONLY dual-confirmed (15 low-RPU AND SNP-foreign)
+        out_gc = gdir / "out_joint_and"
+        subprocess.run(
+            [
+                sys.executable, str(DECONTAM_PY),
+                "--manifest", str(g_man),
+                "--out-dir", str(out_gc),
+                "--out-bam-mode", "index_only",
+                "--matrix-mode", "deduct",
+                "--enable-t4-snp",
+                "--t4-vcf", str(g_vcf),
+                "--drop-thirdparty-joint",
+                "--workers", "1", "--threads", "2", "--scan-threads", "1",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        ba_gc = pd.read_csv(out_gc / "audit" / "barcode_audit.tsv", sep="\t").set_index("cb")
+        assert all(ba_gc.loc[k, "matrix_dropped"] == True for k in lf_keys), "Dual-confirmed foreign cells were not dropped!"
+        assert all(ba_gc.loc[k, "matrix_dropped"] == False for k in lh_keys), "Guarded host cells were dropped in joint mode!"
+        assert all(ba_gc.loc[k, "matrix_dropped"] == False for k in ln_keys), "Unconfirmed low-SNP cells were wrongly dropped in strict joint mode!"
+        with gzip.open(out_gc / "samples" / "SYN_GUARD" / "matrix" / "filtered_clean" / "barcodes.tsv.gz", "rt") as bf:
+            kept_gc = [l.strip() for l in bf if l.strip()]
+        assert len(kept_gc) == 105, f"Expected 105 kept cells in strict joint AND mode, got {len(kept_gc)}"
+        print("[PASS 8/9] T4-SNP strong-host guard + --drop-thirdparty-union (OR) vs --drop-thirdparty-joint (AND)")
+
+        # -----------------------------------------------------------------
+        # Test 9: 2-donor spike-in host-consensus inversion circuit breaker,
+        #         disabling inverted gmm_snp_host_guard, post_cellbender_filter parity,
+        #         and shallow single-donor non-false-trip
+        # -----------------------------------------------------------------
+        sp_dir = tmp / "syn_spikein_circuit_breaker"
+        sp_dir.mkdir()
+        n_sp_snps = 220
+        sp_vcf = sp_dir / "sp.vcf.gz"
+        with gzip.open(sp_vcf, "wt") as vf:
+            vf.write("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=50000>\n")
+            vf.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+            for k in range(n_sp_snps):
+                vf.write(f"chr1\t{1000 + k * 100}\t.\tA\tG\t.\tPASS\tAF=0.5\n")
+
+        # 2-donor mixture where >500 high-UMI Donor A cells fill top-500 Pass-1 seed ->
+        # consensus locks onto Donor A -> 220 native high-RPU Donor B cells (30.1% > 25%)
+        # become snp_foreign_flag=True. Also includes 10 low-RPU Donor A ghosts covering 60
+        # Donor A hom SNPs to verify inverted consensus never guards low-RPU ghosts.
+        cbs_donor_a = [_mk_cb(1000 + i) for i in range(510)]       # High-UMI REF (fills top-500 Pass-1 seed)
+        cbs_donor_b = [_mk_cb(2000 + i) for i in range(220)]       # Native ALT at normal high RPU (9x)
+        cbs_ghost_b = [_mk_cb(2500 + i) for i in range(20)]        # Genuine low-RPU (1.2x) ALT ghosts
+        cbs_ghost_a = [_mk_cb(2600 + i) for i in range(10)]        # Genuine low-RPU (1.1x) REF ghosts (60 hom SNPs)
+        all_sp_cbs = cbs_donor_a + cbs_donor_b + cbs_ghost_b + cbs_ghost_a
+
+        sp_recs = []
+        rid = 0
+        for ci, cb in enumerate(cbs_donor_a):
+            for u in range(15):
+                k = (ci * 15 + u) % n_sp_snps
+                pos1 = 1000 + k * 100 - 10
+                ub = _umi10(10000 + ci * 32 + u)
+                for _ in range(10):
+                    sp_recs.append((pos1, f"SYNFLOWCELL1L1C001R001_{rid}\t0\tchr1\t{pos1}\t255\t40M\t*\t0\t0\t{seq_ref}\t{qual_str}\tCB:Z:{cb}\tUB:Z:{ub}\tGX:Z:ENSG00000000001\n"))
+                    rid += 1
+        for ci, cb in enumerate(cbs_donor_b):
+            for u in range(10):
+                k = (ci * 10 + u) % n_sp_snps
+                pos1 = 1000 + k * 100 - 10
+                ub = _umi10(300000 + ci * 16 + u)
+                for _ in range(9):
+                    sp_recs.append((pos1, f"SYNFLOWCELL1L1C001R001_{rid}\t0\tchr1\t{pos1}\t255\t40M\t*\t0\t0\t{seq_alt}\t{qual_str}\tCB:Z:{cb}\tUB:Z:{ub}\tGX:Z:ENSG00000000001\n"))
+                    rid += 1
+        for ci, cb in enumerate(cbs_ghost_b):
+            for u in range(10):
+                k = (ci * 10 + u) % n_sp_snps
+                pos1 = 1000 + k * 100 - 10
+                ub = _umi10(600000 + ci * 16 + u)
+                n_dup = 2 if (u % 5 == 0) else 1
+                for _ in range(n_dup):
+                    sp_recs.append((pos1, f"SYNFLOWCELL1L1C001R001_{rid}\t0\tchr1\t{pos1}\t255\t40M\t*\t0\t0\t{seq_alt}\t{qual_str}\tCB:Z:{cb}\tUB:Z:{ub}\tGX:Z:ENSG00000000001\n"))
+                    rid += 1
+        for ci, cb in enumerate(cbs_ghost_a):
+            for u in range(60):
+                k = (ci * 6 + u) % n_sp_snps
+                pos1 = 1000 + k * 100 - 10
+                ub = _umi10(700000 + ci * 64 + u)
+                n_dup = 2 if (u % 10 == 0) else 1
+                for _ in range(n_dup):
+                    sp_recs.append((pos1, f"SYNFLOWCELL1L1C001R001_{rid}\t0\tchr1\t{pos1}\t255\t40M\t*\t0\t0\t{seq_ref}\t{qual_str}\tCB:Z:{cb}\tUB:Z:{ub}\tGX:Z:ENSG00000000001\n"))
+                    rid += 1
+
+        sp_recs.sort(key=lambda x: x[0])
+        sp_sam = sp_dir / "sp.sam"
+        with open(sp_sam, "w") as sf:
+            sf.write("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:50000\n")
+            for _, ln in sp_recs:
+                sf.write(ln)
+        sp_bam = sp_dir / "sp.bam"
+        subprocess.run([samtools, "view", "-bS", "-o", str(sp_bam), str(sp_sam)], check=True)
+        subprocess.run([samtools, "index", str(sp_bam)], check=True)
+
+        sp_mat = sp_dir / "filtered"
+        sp_mat.mkdir()
+        with gzip.open(sp_mat / "barcodes.tsv.gz", "wt") as bf:
+            for cb in all_sp_cbs:
+                bf.write(f"{cb}\n")
+        with gzip.open(sp_mat / "features.tsv.gz", "wt") as ff:
+            ff.write("ENSG00000000001\tG1\tGene Expression\n")
+        with gzip.open(sp_mat / "matrix.mtx.gz", "wt") as mf:
+            mf.write(f"%%MatrixMarket matrix coordinate integer general\n1 {len(all_sp_cbs)} {len(all_sp_cbs)}\n")
+            for ci in range(1, len(all_sp_cbs) + 1):
+                mf.write(f"1 {ci} 40\n")
+
+        sp_man = sp_dir / "sp.manifest.tsv"
+        pd.DataFrame([{
+            "sample": "SYN_SPIKE",
+            "family": "SYN_SPIKE",
+            "bam": str(sp_bam),
+            "raw_matrix_dir": str(sp_mat),
+            "filtered_matrix_dir": str(sp_mat),
+        }]).to_csv(sp_man, sep="\t", index=False)
+
+        # 9a: Under --drop-thirdparty-union, circuit breaker aborts SNP drop AND disables gmm_snp_host_guard
+        out_sp_u = sp_dir / "out_union"
+        subprocess.run(
+            [
+                sys.executable, str(DECONTAM_PY),
+                "--manifest", str(sp_man), "--out-dir", str(out_sp_u),
+                "--out-bam-mode", "index_only", "--matrix-mode", "deduct",
+                "--enable-t4-snp", "--t4-vcf", str(sp_vcf), "--drop-thirdparty-union",
+                "--workers", "1", "--threads", "2", "--scan-threads", "1",
+            ],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        sp_sum = pd.read_csv(out_sp_u / "audit" / "sample_decontam_summary.tsv", sep="\t").iloc[0]
+        assert bool(sp_sum["snp_host_inversion_detected"]) is True
+        assert bool(sp_sum["snp_drop_aborted_host_inversion"]) is True
+        assert int(sp_sum["gmm_snp_host_guarded_barcodes"]) == 0
+        ba_sp = pd.read_csv(out_sp_u / "audit" / "barcode_audit.tsv", sep="\t").set_index("cb")
+        donor_b_keys = [c.replace("_", "") for c in cbs_donor_b]
+        donor_a_keys = [c.replace("_", "") for c in cbs_donor_a]
+        ghost_b_keys = [c.replace("_", "") for c in cbs_ghost_b]
+        ghost_a_keys = [c.replace("_", "") for c in cbs_ghost_a]
+        assert all(ba_sp.loc[k, "snp_drop_aborted_host_inversion"] == True for k in donor_b_keys)
+        assert all(ba_sp.loc[k, "snp_foreign_flag"] == True for k in donor_b_keys)
+        assert all(ba_sp.loc[k, "matrix_dropped"] == False for k in donor_b_keys), "Native Donor B cells were dropped!"
+        assert all(ba_sp.loc[k, "recommended_filter_action"] == "review_snp_inversion_aborted" for k in donor_b_keys)
+        assert all(ba_sp.loc[k, "matrix_dropped"] == False for k in donor_a_keys)
+        assert all(ba_sp.loc[k, "matrix_dropped"] == True for k in ghost_b_keys + ghost_a_keys)
+        assert all(ba_sp.loc[k, "gmm_snp_host_guarded"] == False for k in ghost_a_keys), "Inverted consensus guarded Donor A ghosts!"
+        assert all(ba_sp.loc[k, "recommended_filter_action"] == "drop_untraced_low_rpu_gmm" for k in ghost_b_keys + ghost_a_keys)
+
+        # Verify post_cellbender_filter.py --drop-thirdparty-union WITHOUT --follow-audit-drop matches cell-for-cell
+        pcb_sp_u = sp_dir / "pcb_union_nofollow"
+        subprocess.run(
+            [
+                sys.executable, str(POST_CB_PY),
+                "--audit-barcode-tsv", str(out_sp_u / "audit" / "barcode_audit.tsv"),
+                "--sample", "SYN_SPIKE", "--matrix-dir", str(sp_mat),
+                "--drop-thirdparty-union", "--out-dir", str(pcb_sp_u),
+            ],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        pcb_sp_u_sum = json.loads((pcb_sp_u / "post_cellbender_filter_summary.json").read_text())
+        pcb_sp_u_kept = set((pcb_sp_u / "kept_barcodes.txt").read_text().splitlines())
+        assert pcb_sp_u_sum["snp_drop_aborted_barcodes_in_audit"] == len(all_sp_cbs)
+        assert pcb_sp_u_sum["dropped_barcodes"] == len(cbs_ghost_b) + len(cbs_ghost_a)
+        assert all(c in pcb_sp_u_kept for c in cbs_donor_b)
+        assert all(c not in pcb_sp_u_kept for c in cbs_ghost_b + cbs_ghost_a)
+
+        # 9b: Explicit sample_type=spike_in_mixture under strict --drop-thirdparty-joint
+        sp_man_mix = sp_dir / "sp_mix.manifest.tsv"
+        pd.DataFrame([{
+            "sample": "SYN_SPIKE_DECL",
+            "family": "SYN_SPIKE_DECL",
+            "sample_type": "spike_in_mixture",
+            "bam": str(sp_bam),
+            "raw_matrix_dir": str(sp_mat),
+            "filtered_matrix_dir": str(sp_mat),
+        }]).to_csv(sp_man_mix, sep="\t", index=False)
+        out_sp_m = sp_dir / "out_mix"
+        subprocess.run(
+            [
+                sys.executable, str(DECONTAM_PY),
+                "--manifest", str(sp_man_mix), "--out-dir", str(out_sp_m),
+                "--out-bam-mode", "index_only", "--matrix-mode", "deduct",
+                "--enable-t4-snp", "--t4-vcf", str(sp_vcf), "--drop-thirdparty-joint",
+                "--workers", "1", "--threads", "2", "--scan-threads", "1",
+            ],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        ba_spm = pd.read_csv(out_sp_m / "audit" / "barcode_audit.tsv", sep="\t").set_index("cb")
+        assert all(ba_spm.loc[k, "matrix_dropped"] == False for k in donor_b_keys + ghost_b_keys + ghost_a_keys)
+        assert all(ba_spm.loc[k, "recommended_filter_action"] == "review_low_rpu_snp_aborted" for k in ghost_b_keys + ghost_a_keys)
+        pcb_sp_j = sp_dir / "pcb_joint_nofollow"
+        subprocess.run(
+            [
+                sys.executable, str(POST_CB_PY),
+                "--audit-barcode-tsv", str(out_sp_m / "audit" / "barcode_audit.tsv"),
+                "--sample", "SYN_SPIKE_DECL", "--matrix-dir", str(sp_mat),
+                "--drop-thirdparty-joint", "--out-dir", str(pcb_sp_j),
+            ],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        assert json.loads((pcb_sp_j / "post_cellbender_filter_summary.json").read_text())["dropped_barcodes"] == 0
+
+        # 9c: Shallow single-donor library (rpu_gmm_active=False, Q90=5.5) with 30% low-RPU (1.2x) foreign ghosts
+        # must NOT falsely trip snp_host_inversion_detected
+        sh_sd_dir = sp_dir / "shallow_single_donor"
+        sh_sd_dir.mkdir()
+        cbs_sh_nat = [_mk_cb(2700 + i) for i in range(140)]
+        cbs_sh_for = [_mk_cb(2900 + i) for i in range(60)]
+        sh_sd_recs = []
+        rid_sh = 0
+        for ci, cb in enumerate(cbs_sh_nat):
+            for u in range(35):
+                k = (ci * 35 + u) % n_sp_snps
+                pos1 = 1000 + k * 100 - 10
+                ub = _umi10(10000 + ci * 64 + u)
+                for _ in range(6 if (u % 2 == 0) else 5):
+                    sh_sd_recs.append((pos1, f"SYNFLOWCELL1L1C001R001_{rid_sh}\t0\tchr1\t{pos1}\t255\t40M\t*\t0\t0\t{seq_ref}\t{qual_str}\tCB:Z:{cb}\tUB:Z:{ub}\tGX:Z:ENSG00000000001\n"))
+                    rid_sh += 1
+        for ci, cb in enumerate(cbs_sh_for):
+            for u in range(15):
+                k = (ci * 15 + u) % n_sp_snps
+                pos1 = 1000 + k * 100 - 10
+                ub = _umi10(500000 + ci * 32 + u)
+                for _ in range(2 if (u % 5 == 0) else 1):
+                    sh_sd_recs.append((pos1, f"SYNFLOWCELL1L1C001R001_{rid_sh}\t0\tchr1\t{pos1}\t255\t40M\t*\t0\t0\t{seq_alt}\t{qual_str}\tCB:Z:{cb}\tUB:Z:{ub}\tGX:Z:ENSG00000000001\n"))
+                    rid_sh += 1
+        sh_sd_recs.sort(key=lambda x: x[0])
+        sh_sd_sam = sh_sd_dir / "sh_sd.sam"
+        with open(sh_sd_sam, "w") as sf:
+            sf.write("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:50000\n")
+            for _, ln in sh_sd_recs:
+                sf.write(ln)
+        sh_sd_bam = sh_sd_dir / "sh_sd.bam"
+        subprocess.run([samtools, "view", "-bS", "-o", str(sh_sd_bam), str(sh_sd_sam)], check=True)
+        subprocess.run([samtools, "index", str(sh_sd_bam)], check=True)
+        sh_sd_mat = sh_sd_dir / "filtered"
+        sh_sd_mat.mkdir()
+        all_sh_sd_cbs = cbs_sh_nat + cbs_sh_for
+        with gzip.open(sh_sd_mat / "barcodes.tsv.gz", "wt") as bf:
+            for cb in all_sh_sd_cbs:
+                bf.write(f"{cb}\n")
+        with gzip.open(sh_sd_mat / "features.tsv.gz", "wt") as ff:
+            ff.write("ENSG00000000001\tG1\tGene Expression\n")
+        with gzip.open(sh_sd_mat / "matrix.mtx.gz", "wt") as mf:
+            mf.write(f"%%MatrixMarket matrix coordinate integer general\n1 {len(all_sh_sd_cbs)} {len(all_sh_sd_cbs)}\n")
+            for ci in range(1, len(all_sh_sd_cbs) + 1):
+                mf.write(f"1 {ci} 20\n")
+        sh_sd_man = sh_sd_dir / "sh_sd.manifest.tsv"
+        pd.DataFrame([{
+            "sample": "SYN_SHALLOW_30PCT",
+            "family": "SYN_SHALLOW_30PCT",
+            "bam": str(sh_sd_bam),
+            "raw_matrix_dir": str(sh_sd_mat),
+            "filtered_matrix_dir": str(sh_sd_mat),
+        }]).to_csv(sh_sd_man, sep="\t", index=False)
+        out_sh_sd = sh_sd_dir / "out"
+        subprocess.run(
+            [
+                sys.executable, str(DECONTAM_PY),
+                "--manifest", str(sh_sd_man), "--out-dir", str(out_sh_sd),
+                "--out-bam-mode", "index_only", "--matrix-mode", "deduct",
+                "--enable-t4-snp", "--t4-vcf", str(sp_vcf), "--drop-thirdparty-union",
+                "--workers", "1", "--threads", "2", "--scan-threads", "1",
+            ],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        sh_sd_sum = pd.read_csv(out_sh_sd / "audit" / "sample_decontam_summary.tsv", sep="\t").iloc[0]
+        assert sh_sd_sum["rpu_gmm_status"] == "disabled_shallow_sample"
+        assert bool(sh_sd_sum["snp_host_inversion_detected"]) is False
+        assert bool(sh_sd_sum["snp_drop_aborted_host_inversion"]) is False
+        ba_sh_sd = pd.read_csv(out_sh_sd / "audit" / "barcode_audit.tsv", sep="\t").set_index("cb")
+        assert all(ba_sh_sd.loc[c.replace("_", ""), "matrix_dropped"] == True for c in cbs_sh_for)
+        assert all(ba_sh_sd.loc[c.replace("_", ""), "matrix_dropped"] == False for c in cbs_sh_nat)
+        print("[PASS 9/9] Host-inversion circuit breaker, inverted host-guard block, post_cb parity, joint+aborted consistency & shallow 30% non-false-trip")
+
+        print("\n[ALL PASS] All 9 regression checks succeeded!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

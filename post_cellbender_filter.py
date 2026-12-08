@@ -49,9 +49,11 @@ def load_drop_set(
     drop_statuses: Set[str],
     drop_rpu_gmm_flagged: bool,
     drop_snp_flagged: bool = False,
+    drop_thirdparty_joint: bool = False,
     follow_audit_drop: bool = False,
-) -> Tuple[Set[str], pd.DataFrame, int]:
-    df = pd.read_csv(audit_tsv, sep="\t", dtype={"sample": str, "cb": str, "barcode_status": str})
+    allow_snp_drop_on_inversion: bool = False,
+) -> Tuple[Set[str], pd.DataFrame, int, int]:
+    df = pd.read_csv(audit_tsv, sep="\t", dtype={"sample": str, "cb": str, "barcode_status": str}, low_memory=False)
     uniq_samples = sorted(df["sample"].dropna().unique().tolist())
     if sample:
         sub = df[df["sample"] == sample].copy()
@@ -66,19 +68,45 @@ def load_drop_set(
                 f"{audit_tsv} contains multiple samples ({uniq_samples}); please specify --sample <sample_id>."
             )
 
-    df["norm_cb"] = df["cb"].map(normalize_cb)
-    mask = df["barcode_status"].isin(drop_statuses)
-    if drop_rpu_gmm_flagged and "rpu_gmm_flag" in df.columns:
-        gmm_col = df["rpu_gmm_flag"].astype(str).str.lower().isin({"true", "1", "yes"})
-        mask = mask | gmm_col
-    if drop_snp_flagged and "snp_foreign_flag" in df.columns:
-        snp_col = df["snp_foreign_flag"].astype(str).str.lower().isin({"true", "1", "yes"})
-        mask = mask | snp_col
-
     def _istrue(col: str) -> "pd.Series":
         if col not in df.columns:
             return pd.Series(False, index=df.index)
         return df[col].astype(str).str.lower().isin({"true", "1", "yes"})
+
+    df["norm_cb"] = df["cb"].map(normalize_cb)
+    mask = df["barcode_status"].isin(drop_statuses)
+    gmm_col = _istrue("rpu_gmm_flag") & ~_istrue("gmm_snp_host_guarded")
+    snp_col = _istrue("snp_foreign_flag")
+
+    # Respect host-inversion / spike_in_mixture circuit breaker from barcode_audit.tsv
+    aborted_col = _istrue("snp_drop_aborted_host_inversion")
+    if "recommended_filter_action" in df.columns:
+        rec_aborted = df["recommended_filter_action"].astype(str).isin(
+            {"review_snp_inversion_aborted", "review_low_rpu_snp_aborted"}
+        )
+        if rec_aborted.any():
+            aborted_samples = set(df.loc[rec_aborted, "sample"].dropna().astype(str))
+            aborted_col = aborted_col | df["sample"].astype(str).isin(aborted_samples)
+    n_snp_aborted = int(aborted_col.sum())
+
+    if n_snp_aborted > 0 and (drop_snp_flagged or drop_thirdparty_joint) and not allow_snp_drop_on_inversion:
+        eff_snp_col = snp_col & ~aborted_col
+        print(
+            f"[CIRCUIT-BREAKER] post_cellbender_filter: suppressing single-donor T4-SNP barcode dropping "
+            f"for {n_snp_aborted} audit rows marked snp_drop_aborted_host_inversion=True "
+            f"(pass --allow-snp-drop-on-inversion to override).",
+            file=sys.stderr,
+        )
+    else:
+        eff_snp_col = snp_col
+
+    if drop_rpu_gmm_flagged:
+        mask = mask | gmm_col
+    if drop_snp_flagged:
+        mask = mask | eff_snp_col
+    if drop_thirdparty_joint:
+        # Strict joint intersection (AND): requires BOTH unguarded low-RPU GMM AND active T4-SNP discordance.
+        mask = mask | (gmm_col & eff_snp_col)
 
     rescued_mask = _istrue("snp_host_rescued")
     n_rescued_in_audit = int(rescued_mask.sum())
@@ -86,8 +114,8 @@ def load_drop_set(
     mask = mask & ~rescued_mask
     if follow_audit_drop:
         # Mirror exactly what the main run dropped from filtered_clean (includes multi-lane native-cell
-        # protection and --rescue-snp-host), while still filtering any non-STARsolo CellBender-rescued
-        # droplets flagged by the status/flag rules above.
+        # protection, host-inversion circuit breaker, and --rescue-snp-host), while still filtering any
+        # non-STARsolo CellBender-rescued droplets flagged by the status/flag rules above.
         if "matrix_dropped" not in df.columns or "in_starsolo_filtered" not in df.columns:
             raise ValueError(
                 "--follow-audit-drop requires a barcode_audit.tsv with `matrix_dropped` and `in_starsolo_filtered` columns."
@@ -96,7 +124,7 @@ def load_drop_set(
 
     dropped_df = df[mask].copy()
     drop_set = set(dropped_df["norm_cb"])
-    return drop_set, dropped_df, n_rescued_in_audit
+    return drop_set, dropped_df, n_rescued_in_audit, n_snp_aborted
 
 
 def load_10x_mtx_dir(mat_dir: Path) -> Tuple[csc_matrix, List[str], List[List[str]]]:
@@ -300,15 +328,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument(
         "--drop-thirdparty-joint",
         action="store_true",
-        help="Drop both RPU and T4-SNP third-party flagged barcodes (shorthand for --drop-rpu-gmm-flagged + --drop-snp-flagged)",
+        help="Drop barcodes confirmed by BOTH unguarded RPU-GMM AND T4-SNP (strict intersection; protects 2-donor spike-in high-RPU native cells)",
+    )
+    p.add_argument(
+        "--drop-thirdparty-union",
+        action="store_true",
+        help="Drop barcodes flagged by EITHER unguarded RPU-GMM OR T4-SNP (shorthand for --drop-rpu-gmm-flagged + --drop-snp-flagged; still respects host-inversion circuit breaker)",
+    )
+    p.add_argument(
+        "--allow-snp-drop-on-inversion",
+        action="store_true",
+        help="Override the safety circuit breaker that suppresses T4-SNP barcode dropping on host-inversion or spike_in_mixture samples",
     )
     args = p.parse_args(argv)
 
     drop_statuses = {x.strip() for x in args.drop_statuses.split(",") if x.strip()}
-    want_rpu = args.drop_rpu_gmm_flagged or args.drop_thirdparty_joint
-    want_snp = args.drop_snp_flagged or args.drop_thirdparty_joint
-    drop_set, dropped_audit_df, n_rescued_in_audit = load_drop_set(
-        args.audit_barcode_tsv, args.sample, drop_statuses, want_rpu, want_snp, args.follow_audit_drop
+    want_rpu = args.drop_rpu_gmm_flagged or args.drop_thirdparty_union
+    want_snp = args.drop_snp_flagged or args.drop_thirdparty_union
+    want_joint = bool(args.drop_thirdparty_joint)
+    drop_set, dropped_audit_df, n_rescued_in_audit, n_snp_aborted = load_drop_set(
+        args.audit_barcode_tsv,
+        args.sample,
+        drop_statuses,
+        want_rpu,
+        want_snp,
+        want_joint,
+        args.follow_audit_drop,
+        args.allow_snp_drop_on_inversion,
     )
 
     genomes: Optional[List[str]] = None
@@ -379,6 +425,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "drop_statuses": sorted(drop_statuses),
         "drop_rpu_gmm_flagged": want_rpu,
         "drop_snp_flagged": want_snp,
+        "drop_thirdparty_joint": want_joint,
+        "drop_thirdparty_union": bool(args.drop_thirdparty_union),
+        "allow_snp_drop_on_inversion": bool(args.allow_snp_drop_on_inversion),
+        "snp_drop_aborted_barcodes_in_audit": int(n_snp_aborted),
         "follow_audit_drop": bool(args.follow_audit_drop),
         "rescued_barcodes_in_audit": int(n_rescued_in_audit),
         "audit_candidates_to_drop": len(drop_set),

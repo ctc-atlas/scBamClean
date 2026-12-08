@@ -27,7 +27,7 @@ Cross-sample barcode/molecule swapping occurs predominantly within the same phys
    When co-sequenced source BAMs are missing from the manifest, two orthogonal single-sample detectors identify foreign cells:
    - **Q90-Anchored RPU Mixture Model**: Swapped foreign cells typically exhibit markedly lower reads per UMI (RPU) than native host cells. The model gates activation on the sample 90th-percentile RPU (preventing median collapse in heavily contaminated libraries), fits a 2-component `log2(RPU)` mixture, applies a constrained low-fraction anchor detector for deep libraries with low contamination (`~0.2%–1%`), and flags collapsed all-foreign libraries (`median < 1.5x` and `Q90 < 2.2x`).
    - **Exonic SNP Genotyping (`--enable-t4-snp`)**: A sequential streaming pileup engine (`t4_fast_pileup`) evaluates alleles across a bundled panel of **295,493 common hg38 exonic 1000G SNPs** (`panels/T4_exon_all.hg38.vcf.gz`). For non-traceable host cells, Stage 3 purged molecules are skipped so cross-talk does not trigger false SNP flags, while traceable foreign cells retain full cross-validation. A 2-pass host consensus genotype is built directly from the BAM; each cell is scored on host-homozygous sites (requiring per-site `VAF >= 0.50` to suppress single-read sequencing error) while host-heterozygous sites serve only as protective host evidence (preventing false positives from somatic LOH in tumor samples).
-   - **T4-SNP Strong-Host Guard on Untraced Low-RPU Cells (`v0.4.1`, enabled by default)**: When `--enable-t4-snp` is active and an **untraced** cell (`barcode_status != traceable_foreign_barcode`) is flagged solely by RPU-GMM (`snp_foreign_flag == False`) yet overwhelmingly confirmed as pure host genotype (`snp_n_hom_sites >= 50`, `snp_disc_rate <= 0.02`, `snp_llr <= -8.0`, >2,980:1 Bayes odds for host), `scBamClean` protects it from blind deletion and labels it `keep_low_rpu_host_review` (`gmm_snp_host_guarded = True`). This guard never overrides traceable 4-tuple foreign cells or `snp_foreign_flag` calls, and can be disabled via `--no-gmm-snp-host-guard`.
+   - **T4-SNP Strong-Host Guard on Untraced Low-RPU Cells (`v0.4.1`, enabled by default)**: When `--enable-t4-snp` is active and an **untraced** cell (`barcode_status != traceable_foreign_barcode`) is flagged solely by RPU-GMM (`snp_foreign_flag == False`) yet overwhelmingly confirmed as pure host genotype (`snp_n_hom_sites >= 50`, `snp_disc_rate <= 0.02`, `snp_llr <= -8.0`, >2,980:1 Bayes odds for host), `scBamClean` protects it from blind deletion and labels it `keep_low_rpu_host_review` (`gmm_snp_host_guarded = True`). This guard never overrides traceable 4-tuple foreign cells or `snp_foreign_flag` calls, is automatically disabled whenever `snp_host_inversion_detected` or `sample_type=spike_in_mixture` is active (preventing inverted consensus from guarding low-RPU ghosts), and can also be disabled manually via `--no-gmm-snp-host-guard`.
 
 4. **Lane-Scoped Masking, Clean Matrices, and Audit Reports**  
    Emits lane-scoped `<sample>.read_mask.bin.gz` (preserving uncontaminated sibling lanes in multi-lane merged libraries), generates `raw_clean/` (preserving all empty-droplet columns for CellBender) and `filtered_clean/`, and outputs complete sample-, pair-, lane-, and cell-level audit tables.
@@ -53,7 +53,7 @@ Manual build requirements:
 # Compile the three C++17 engines: bam_decontam_engine, t4_fast_pileup, bam_recount_engine
 bash build.sh
 
-# Run bundled 4-sample mini demo + all 8 v0.4.1 regression checks (~35 s)
+# Run bundled 4-sample mini demo + all 9 regression checks (~35 s)
 bash test_demo.sh
 ```
 
@@ -87,6 +87,7 @@ In a held-out blind test hiding co-sequenced source BAMs (354,536 cells; default
 - **Known boundaries**:
   - Without co-sequenced source BAMs, single-sample detection operates at the whole-cell level (cannot strip sparse foreign molecules inside native host cells) and cannot separate same-donor cross-tissue swapping (e.g., paired blood and pleural effusion from the same patient).
   - Rare physical barcode collisions between two libraries from the **same donor** are intentionally excluded from `--rescue-snp-host` (identical genotypes cannot distinguish same-donor cross-tissue swapping).
+  - **2-donor spike-in / cell-line mixtures**: The automatic host-consensus inversion circuit breaker triggers when `> 25%` (`>= 30` cells) of high-RPU non-traceable cells are SNP-discordant, aborting single-donor T4-SNP barcode deletion and disabling `gmm_snp_host_guard`. For intentional low-fraction spike-in controls where the spiked minority donor represents `< 25%` of cells (e.g., 5%–20% cell line in PBMC), either declare `sample_type=spike_in_mixture` in `manifest.tsv` or use strict `--drop-thirdparty-joint` (avoid `--drop-thirdparty-union` / `--drop-snp-flagged` without `sample_type=spike_in_mixture`).
   - Ultra-rare cross-donor physical barcode-collision chimeras rescued by strong residual host SNP signal may retain a small fraction of unshared foreign molecules; standard downstream CellBender and doublet QC remains recommended.
 
 ---
@@ -103,6 +104,7 @@ In a held-out blind test hiding co-sequenced source BAMs (354,536 cells; default
 | **Recommended** | `raw_matrix_dir` (e.g., `2.matrix/raw/`) | Contains `barcodes.tsv.gz`, `features.tsv.gz`, `matrix.mtx.gz`; required for exact `raw_clean/` recounting (`--matrix-mode recount`) to preserve empty droplets for CellBender 0.3.2. |
 | **Recommended** | `filtered_matrix_dir` (e.g., `2.matrix/filtered/`) | Defines the called-cell universe for anchors, RPU GMM, T4 SNP scoring, whole-barcode filtering, and `filtered_clean/`. If organized as `<dir>/raw` and `<dir>/filtered`, a single `matrix_dir` column is auto-detected. |
 | **Recommended** | `family` | Parallel aliquots or re-sequencing runs from the **same physical single-cell capture must share the same `family`**; independent captures should use distinct `family` names. |
+| **Optional** | `sample_type` | Defaults to `standard`. Set to `spike_in_mixture` (also accepts `two_donor_mixture`, `multi_donor`, `spike_in`) on known 2-donor cell-line spike-in controls (especially `< 25%` minority spike-ins) to explicitly disable single-donor T4-SNP deletion and `gmm_snp_host_guard`. |
 | **Bundled** | `panels/T4_exon_all.hg38.vcf.gz` | Built-in 295,493 hg38 common exonic SNP panel, loaded automatically by `--enable-t4-snp` / `--rescue-snp-host` (override with `--t4-vcf` only for non-hg38 genomes). |
 | **Downstream (Optional)** | CellBender `.h5` / 1000G whole-genome VCF | Pass `<sample>_out_filtered.h5` + `audit/barcode_audit.tsv` to `post_cellbender_filter.py`; pass original BAM + `<sample>.read_mask.bin.gz` + full 1000G SNP VCF (e.g., `genome1K.phase3.SNP_AF5e2.chr1toX.hg38.sorted.vcf.gz`) to `prepare_pileup_inputs.py` for `cellsnp-lite`/Numbat. |
 
@@ -162,7 +164,8 @@ python3 scbamclean.py \
   - `--out-bam-mode index_only`: Emits compact 1-bit `<sample>.read_mask.bin.gz` without rewriting full BAMs (stream clean BAMs on demand via `bam_decontam_engine apply-index`).
   - `--matrix-mode recount --platform auto`: Auto-detects platform and recomputes exact `raw_clean/` (keeping all empty droplets for CellBender) and `filtered_clean/` matrices (`--matrix-mode deduct` for fast approximate subtraction).
   - `--drop-foreign-barcodes --purge-foreign-barcodes-in-bam`: Lane-scoped removal of filtered traceable foreign barcodes (uncontaminated sibling lanes remain untouched).
-  - `--enable-t4-snp --drop-thirdparty-joint`: Activates bundled hg38 T4 exonic SNP + RPU mixture screening for missing third-party libraries (omit `--enable-t4-snp` for non-human genomes); includes the `v0.4.1` strong-host SNP guard on untraced low-RPU cells by default.
+  - `--enable-t4-snp --drop-thirdparty-joint`: Activates bundled hg38 T4 exonic SNP + RPU mixture screening with **strict joint intersection (AND: unguarded RPU-GMM AND T4-SNP)** so high-RPU native cells in 2-donor spike-ins are never dropped by SNP alone (omit `--enable-t4-snp` for non-human genomes); includes the `v0.4.1` strong-host SNP guard on untraced low-RPU cells by default (automatically disabled on host-inversion or `spike_in_mixture` samples).
+  - `--drop-thirdparty-union` (optional OR mode): Explicit shorthand for `--drop-untraced-low-rpu-barcodes --drop-snp-flagged` (drops barcodes flagged by EITHER unguarded RPU-GMM OR T4-SNP); still protected by the automatic host-consensus inversion / `sample_type=spike_in_mixture` circuit breaker unless `--allow-snp-drop-on-inversion` is explicitly passed.
   - `--rescue-snp-host` (optional, zero patient IDs): Scores residual post-purge molecules (`resid_snp_*`) in the same single BAM pass and compares pairwise Pass-2 host consensus genotypes (`audit/sample_genotype_concordance.tsv`); rescues a traceable-foreign cell only when all traced source families are genetically confirmed cross-donor (`>= 200` shared hom SNPs, `>= 3%` opposite hom rate) and residual molecules strongly match the host (`resid_snp_n_hom_sites >= 100`, `resid_snp_disc_rate <= 0.02`, `resid_snp_llr <= -10.0`, `>= 300` clean UMIs, non-low-RPU). Traced foreign molecules are still purged at the molecule level.
 - **Multi-contaminated-lane libraries**: When one sample spans multiple contaminated lanes processed separately, merge its 1-bit masks with `./bam_decontam_engine merge-index --bam <orig.bam> --in-index <maskA> --in-index <maskB> --out-index <merged.bin.gz>` and run `bam_recount_engine` once to produce the final clean matrices.
 
@@ -195,7 +198,7 @@ python3 scbamclean.py \
 
 ### Downstream Adapters (Both Modes): CellBender 0.3.2 & `cellsnp-lite` / Numbat
 
-1. **CellBender 0.3.2 Bridge Filter**: Run CellBender 0.3.2 on `samples/<sample>/matrix/raw_clean/`, then filter residual foreign cells with `post_cellbender_filter.py` (`--follow-audit-drop` honors `matrix_dropped`, multi-lane protection, `--rescue-snp-host`, and `v0.4.1` host-guarded cells while still intercepting newly rescued non-`filtered` foreign droplets):
+1. **CellBender 0.3.2 Bridge Filter**: Run CellBender 0.3.2 on `samples/<sample>/matrix/raw_clean/`, then filter residual foreign cells with `post_cellbender_filter.py` (automatically respects `snp_host_rescued` and the `snp_drop_aborted_host_inversion` circuit breaker even without `--follow-audit-drop`; pass `--allow-snp-drop-on-inversion` to override; `--follow-audit-drop` additionally mirrors exact `matrix_dropped` and multi-lane protection while still intercepting newly rescued non-`filtered` foreign droplets):
 
 ```bash
 python3 post_cellbender_filter.py \
@@ -281,10 +284,12 @@ Key columns in `audit/barcode_audit.tsv`:
 - `rpu_gmm_posterior_low` / `rpu_gmm_flag`: Low-RPU component posterior probability and GMM flag.
 - `snp_n_hom_sites` / `snp_disc_rate` / `snp_llr` / `snp_foreign_flag`: Covered host-homozygous SNP sites, discordant rate (`VAF >= 0.50`), Bayesian LLR, and SNP foreign flag.
 - `resid_snp_n_hom_sites` / `resid_snp_disc_rate` / `resid_snp_llr`: Post-purge residual-molecule host SNP metrics computed under `--rescue-snp-host`.
-- `thirdparty_joint_flag`: Final third-party drop flag (RPU or SNP after applying the `v0.4.1` strong-host guard).
-- `gmm_snp_host_guarded`: Whether protected by the `v0.4.1` untraced low-RPU strong-host SNP guard (`keep_low_rpu_host_review`).
+- `thirdparty_joint_flag`: Strict intersection third-party flag (`(rpu_gmm_flag AND NOT gmm_snp_host_guarded) AND snp_foreign_flag`), used by `--drop-thirdparty-joint`.
+- `thirdparty_union_flag`: Union third-party flag (`(rpu_gmm_flag AND NOT gmm_snp_host_guarded) OR snp_foreign_flag`), corresponding to `--drop-thirdparty-union`.
+- `snp_drop_aborted_host_inversion`: Whether the host-consensus inversion / `sample_type=spike_in_mixture` circuit breaker aborted single-donor T4-SNP barcode dropping for this sample (also honored by `post_cellbender_filter.py`).
+- `gmm_snp_host_guarded`: Whether protected by the `v0.4.1` untraced low-RPU strong-host SNP guard (`keep_low_rpu_host_review`; automatically disabled on host-inversion or `spike_in_mixture` samples).
 - `snp_host_rescued` / `matrix_dropped`: Whether exempted by `--rescue-snp-host`, and whether ultimately dropped from `filtered_clean/`.
-- `barcode_status` / `recommended_filter_action`: Cell classification and final recommended action.
+- `barcode_status` / `recommended_filter_action`: Cell classification and final recommended action (including `review_snp_inversion_aborted` and `review_low_rpu_snp_aborted`).
 
 ---
 
