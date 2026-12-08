@@ -1,4 +1,4 @@
-# scBamClean（v0.4.1）— 单细胞定量后 BAM 跨样本去污染工具
+# scBamClean（v0.4.2）— 单细胞定量后 BAM 跨样本去污染工具
 
 [English](README.md) | **中文文档**
 

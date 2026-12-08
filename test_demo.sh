@@ -6,7 +6,7 @@ DEMO_MANIFEST="${SCRIPT_DIR}/examples/mini_demo/manifest.tsv"
 OUT_DIR="${1:-${SCRIPT_DIR}/examples/demo_test_output}"
 
 echo "============================================================"
-echo " [1/4] Building C++17 engines (scBamClean v0.4.1)"
+echo " [1/4] Building C++17 engines (scBamClean v0.4.2)"
 echo "============================================================"
 bash "${SCRIPT_DIR}/build.sh"
 
@@ -26,7 +26,7 @@ python3 "${SCRIPT_DIR}/scbamclean.py" \
   --scan-threads 4
 
 echo "============================================================"
-echo " [3/4] Verifying core invariants & v0.4.1 hardening checks"
+echo " [3/4] Verifying core invariants & v0.4.2 hardening checks"
 echo "============================================================"
 python3 - "${SCRIPT_DIR}" "${OUT_DIR}" << 'PYEOF'
 import gzip, hashlib, json, shutil, subprocess, sys
@@ -44,7 +44,7 @@ gmm = pd.read_csv(out_dir / "audit/rpu_mixture_summary.tsv", sep="\t")
 gmm_lane = pd.read_csv(out_dir / "audit/rpu_mixture_by_lane.tsv", sep="\t")
 bc_audit = pd.read_csv(out_dir / "audit/barcode_audit.tsv", sep="\t")
 
-print("\n--- Sample Decontamination Summary (v0.4.1) ---")
+print("\n--- Sample Decontamination Summary (v0.4.2) ---")
 print(summary[[
     "sample", "family", "lane_purged_over_total_molecules",
     "purged_molecules", "bam_removed_reads", "bam_removed_intron_linked_reads",
@@ -162,12 +162,12 @@ assert re_meta["total_purged_molecule_instances"] == 0, f"Residual contamination
 
 shutil.rmtree(recheck_dir)
 recheck_manifest.unlink()
-print("\n[PASS] All v0.4.1 core invariant checks succeeded! Output saved at:", out_dir)
+print("\n[PASS] All v0.4.2 core invariant checks succeeded! Output saved at:", out_dir)
 PYEOF
 echo "============================================================"
-echo " [4/4] Running v0.4.1 feature regressions (1-bit index, T4 SNP, RPU anchor, auto-lane)"
+echo " [4/4] Running v0.4.2 feature regressions (1-bit index, T4 SNP, RPU anchor, auto-lane)"
 echo "============================================================"
 python3 "${SCRIPT_DIR}/test_regressions.py"
 echo "============================================================"
-echo " [ALL DONE] scBamClean v0.4.1 end-to-end verification passed!"
+echo " [ALL DONE] scBamClean v0.4.2 end-to-end verification passed!"
 echo "============================================================"

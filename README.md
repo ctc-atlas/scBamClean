@@ -1,4 +1,4 @@
-# scBamClean (v0.4.1) — Post-Quantification BAM Cross-Sample Decontamination for scRNA-seq
+# scBamClean (v0.4.2) — Post-Quantification BAM Cross-Sample Decontamination for scRNA-seq
 
 **English** | [中文文档](README_CN.md)
 

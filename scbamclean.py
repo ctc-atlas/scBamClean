@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Post-Quantification BAM Cross-Sample Decontamination Tool (`scbamclean.py` v0.4.1)
+Post-Quantification BAM Cross-Sample Decontamination Tool (`scbamclean.py` v0.4.2)
 for Dapu (StarScope) and Singleron (CeleScope) scRNA-seq data.
 """
 
@@ -41,7 +41,7 @@ from v040_thirdparty_snp import (  # noqa: E402
     run_t4_snp_for_sample,
 )
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 SPIKE_IN_SAMPLE_TYPES = {"spike_in_mixture", "two_donor_mixture", "multi_donor", "spike_in"}
 
 
@@ -1453,7 +1453,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
         eff_gmm_snp_host_guard = bool(want_gmm_snp_host_guard and not inv_detected and not is_spike_mix)
         if snp_drop_aborted and (inv_detected or args.enable_t4_snp or want_snp_only_drop or want_joint_and_drop):
             reason = "sample_type=" + s.sample_type if is_spike_mix else "host_consensus_inversion"
-            guard_note = "; gmm_snp_host_guard disabled" if want_gmm_snp_host_guard else ""
+            disabled_parts = []
+            if want_gmm_snp_host_guard:
+                disabled_parts.append("gmm_snp_host_guard disabled")
+            if want_rescue_host:
+                disabled_parts.append("rescue_snp_host disabled")
+            guard_note = ("; " + ", ".join(disabled_parts)) if disabled_parts else ""
             print(
                 f"[CIRCUIT-BREAKER] {s.sample}: disabling single-donor T4-SNP barcode dropping ({reason}; "
                 f"high-RPU SNP-flagged={s_snp_sum.get('n_high_rpu_snp_flagged', 0)}/{s_snp_sum.get('n_high_rpu_cells', 0)}"
@@ -1620,6 +1625,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, object]:
             if (
                 bclass == "traceable_foreign_barcode"
                 and want_rescue_host
+                and not inv_detected
+                and not is_spike_mix
                 and in_filtered
                 and not gmm_flag
                 and resid_snp_n_hom >= args.rescue_min_hom_sites

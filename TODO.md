@@ -1,6 +1,7 @@
 # `scBamClean` 优化路线图与进度 (`TODO.md`)
 
 本文档记录 `scBamClean` 的演进记录与开发进度。  
+**2026-12-08 更新（`v0.4.2`）**：合入合作方 P0 修复并补齐熔断闭环——将 `--drop-thirdparty-joint` 修正为严格双信号交集（AND）、新增显式 `--drop-thirdparty-union`（OR）、新增双供体加标样宿主共识翻转自动熔断（`snp_host_inversion_detected` / `snp_drop_aborted_host_inversion`）与可选 `sample_type=spike_in_mixture` 声明，熔断触发时同步停用单供体 SNP 删除、`gmm_snp_host_guard` 与 `--rescue-snp-host`，并同步至 `post_cellbender_filter.py`（全 9/9 回归通过）。  
 **2026-12-07 更新（`v0.4.1`）**：在 `v0.4.0` 基础上，新增未溯源低 RPU 细胞的 T4 SNP 强宿主保护机制（默认开启，当 `snp_n_hom_sites ≥ 50`、`snp_disc_rate ≤ 0.02`、`snp_llr ≤ -8.0` 且无四元组溯源时保留并标记 `keep_low_rpu_host_review`，可用 `--no-gmm-snp-host-guard` 关闭）、补齐 `bam_recount_engine` 桶式并行优化（`1.52×` 提速且逐字节一致），并彻底移除所有患者 ID / 外部供体表依赖（全自动基于 BAM 纯合 SNP 一致性判别同源/异源）。  
 **2026-12-06 更新（`v0.4.0`）**：在 `v0.2.0`（TODO 1/2/4/5/6/7）基础上，新增了 1-bit 独立污染位图索引（`index_only` / `apply-index` / `merge-index`）、C++ 矩阵重算引擎（`bam_recount_engine`，`--matrix-mode recount`）、基于 `Q90` 与低比例锚点的 RPU 混合模型、顺序流式 `T4` 外显子 SNP 模块（`t4_fast_pileup` + 内置 29.5 万 hg38 常见位点）及自动分泳道清单工具（`build_lane_manifests.py`）；`TODO 3` 按原计划暂缓。
 
